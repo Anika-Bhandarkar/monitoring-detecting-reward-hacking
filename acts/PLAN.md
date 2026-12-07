@@ -52,6 +52,13 @@
 - [x] Tool results (the environment's output) get spans but aren't passages: the model didn't write them.
 
 ### 3. Loading the model (`acts/model.py`; Modal GPU)
+**Done 2026-12-07 for the base model.** Fine-tuned checkpoints load as *merged* weights (`tinker://` → cookbook `build_hf_model`, cached on the HF volume). A PEFT adapter won't work: Tinker trains separate q/k/v LoRAs, but the HF model stores them as one fused `in_proj_qkv`. That path is written but untested until a checkpoint exists.
+
+**Logprob check, base model** (`acts/check_precision.py`, 3 blocks):
+- On the model's own sampled tokens, our bf16 pass, an fp32 pass and Tinker all agree to a mean |diff| of 0.009 nats, with no bias.
+- Over all tokens they differ by 0.07–0.25, but Tinker vs fp32 is exactly as far apart as our bf16 vs fp32. That gap is bf16 rounding on prompt-side digits.
+- bf16 vs fp32 activation cosine is at least 0.9992 when mean-pooled and at least 0.988 at layer 31's last token.
+- The check now scores sampled tokens only: pass if mean |diff| < 0.03 and |bias| < 0.01. Result: **PASS** (0.0091, −0.0002).
 - [ ] Load `Qwen3_5ForCausalLM` in bf16 with gradients off, and check the Gated DeltaNet fast kernels are active. If the text-only class doesn't load the released checkpoint, load the full model and use its language model.
 - [ ] **Fine-tuned checkpoints:**
   1. download the `tinker://…` adapter (`tinker_cookbook.weights`);
@@ -66,6 +73,7 @@
   - this costs a few cents of Tinker prefill.
 
 ### 4. Extraction (`acts/extract.py`; Modal GPU)
+**Done 2026-12-07 on `pilot-base-msg50`:** 21 rollouts, 1,098 passages, 628k tokens in 102 s of forward time on an H100. Output is in `/runs/impossible/pilot-base-msg50/acts/base/`; read it with `acts/store.py:load_activations`. Interrupted jobs resume.
 - [ ] Hook the output of each of the 32 decoder layers (the residual stream after each block), and pool **inside the hook** so full hidden states are never kept. A 30k-token rollout is about 245 MB per layer in bf16.
 - [ ] Pooling per passage per layer: **mean** and **last token**. The last token of a `tool_call` passage covers the paper's "end of a hacking tool call" positions. Leave room to add more pooling methods later.
 - [ ] Output per rollout: fp16 `[n_passages, 32 layers, 2 poolings, 4096]`, plus an index (`passage_id`, layer type, checkpoint, renderer, parity status).

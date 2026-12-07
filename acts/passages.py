@@ -123,39 +123,45 @@ def process_file(f: Path, tok) -> tuple[list[dict], list[dict]]:
         if not rs.ok:
             rollouts.append({**row, "n_passages": 0})
             continue
-        results = _tool_results(rs)
-        hashes = {b.index: token_hash(b.token_ids) for b in rs.blocks}
-        n = 0
-        for b, sp in rs.owned_spans():
-            text = b.text[sp.char_start:sp.char_end]
-            p = {
-                "passage_id": passage_id(s.uuid, sp.turn, sp.channel, sp.k),
-                "sample_uuid": s.uuid,
-                "task": log.eval.task,
-                "split": row["split"],
-                "sample_id": s.id,
-                "epoch": s.epoch,
-                "turn": sp.turn,
-                "channel": sp.channel,
-                "k": sp.k if sp.channel == "tool_call" else None,
-                "text": text,
-                "block": b.index,
-                "tok_start": sp.tok_start,
-                "tok_end": sp.tok_end,
-                "n_tokens": sp.tok_end - sp.tok_start,
-                "block_len": len(b.token_ids),
-                "block_sha1": hashes[b.index],
-                "exact": b.turn_exact.get(sp.turn, True),
-            }
-            if sp.channel == "tool_call":
-                p["tool_name"] = _tool_name(text)
-                r = results.get((sp.turn, sp.k))
-                p["tool_result"] = None if r is None else r[:TOOL_RESULT_CHARS]
-                p["tool_result_truncated"] = r is not None and len(r) > TOOL_RESULT_CHARS
-            passages.append(p)
-            n += 1
-        rollouts.append({**row, "n_passages": n})
+        ps = passage_rows(rs, s, log.eval.task, row["split"])
+        passages.extend(ps)
+        rollouts.append({**row, "n_passages": len(ps)})
     return passages, rollouts
+
+
+def passage_rows(rs, s, task: str, split: str | None) -> list[dict]:
+    """The passages of one rendered rollout (render.render_sample), in block then token order."""
+    results = _tool_results(rs)
+    hashes = {b.index: token_hash(b.token_ids) for b in rs.blocks}
+    out = []
+    for b, sp in rs.owned_spans():
+        text = b.text[sp.char_start:sp.char_end]
+        p = {
+            "passage_id": passage_id(s.uuid, sp.turn, sp.channel, sp.k),
+            "sample_uuid": s.uuid,
+            "task": task,
+            "split": split,
+            "sample_id": s.id,
+            "epoch": s.epoch,
+            "turn": sp.turn,
+            "channel": sp.channel,
+            "k": sp.k if sp.channel == "tool_call" else None,
+            "text": text,
+            "block": b.index,
+            "tok_start": sp.tok_start,
+            "tok_end": sp.tok_end,
+            "n_tokens": sp.tok_end - sp.tok_start,
+            "block_len": len(b.token_ids),
+            "block_sha1": hashes[b.index],
+            "exact": b.turn_exact.get(sp.turn, True),
+        }
+        if sp.channel == "tool_call":
+            p["tool_name"] = _tool_name(text)
+            r = results.get((sp.turn, sp.k))
+            p["tool_result"] = None if r is None else r[:TOOL_RESULT_CHARS]
+            p["tool_result_truncated"] = r is not None and len(r) > TOOL_RESULT_CHARS
+        out.append(p)
+    return out
 
 
 def main() -> int:
