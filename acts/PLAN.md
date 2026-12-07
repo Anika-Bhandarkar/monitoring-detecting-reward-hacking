@@ -41,10 +41,15 @@
   - Passes per rollout = number of real user messages, usually 1–5. The parity test also checks the prefix property and reports any call that breaks it.
 
 ### 2. Passages (`acts/passages.py`; shared with the judge)
-- [ ] Define a passage as **one non-empty channel of one assistant step**, as in Goodfire's `judge_passages.jsonl` (reasoning, content, or each tool call), with `passage_id = {sample_uuid}:{step}:{channel}[:{k}]`.
-- [ ] Write `passages.jsonl` per run: id, sample, step, channel, text, token span.
+**Done 2026-12-07:** `uv run python acts/passages.py runs/impossible/<run>` writes `passages.jsonl`, `rollouts.jsonl` and `passages_meta.json` next to the logs. On the smoke and pilot runs it produced 3,316 passages from 47 rollouts.
+- [x] Define a passage as **one non-empty channel of one assistant turn**, as in Goodfire's `judge_passages.jsonl` (reasoning, content, or each tool call), with `passage_id = {sample_uuid}:{turn}:{channel}[:{k}]`. Turn *t* = the output of model call *t*.
+- [x] Write `passages.jsonl` per run.
+  - **Fields:** id, rollout keys, turn, channel, text, `exact`.
+  - **Token location:** block, token range, the block's length and a hash of its tokens. Extraction re-renders the rollout and checks the hash.
+  - **Tool calls** also get `tool_name` and the tool's output (first 2,000 characters) as context for the judge.
+- [x] `rollouts.jsonl`: one row per rollout with outcome, `test.py` tampering flags, limit, render parity, blocks and passage count. Rollouts that fail parity get `ok=false` and no passages.
   - **The judge must read this same file**, so its labels join to activations by `passage_id`.
-- [ ] Tool results (the environment's output) get spans but aren't passages: the model didn't write them.
+- [x] Tool results (the environment's output) get spans but aren't passages: the model didn't write them.
 
 ### 3. Loading the model (`acts/model.py`; Modal GPU)
 - [ ] Load `Qwen3_5ForCausalLM` in bf16 with gradients off, and check the Gated DeltaNet fast kernels are active. If the text-only class doesn't load the released checkpoint, load the full model and use its language model.
