@@ -85,7 +85,11 @@
 - [ ] Token parity passes on every rollout (step 1); flag and exclude any that fail.
 - [ ] Logprob parity with Tinker (step 3).
 - [ ] Running the same rollout twice gives identical activations; no NaN or inf values; per-layer norms look sensible.
-- [ ] **Plumbing probe:** a difference-of-means direction separating `reasoning` from `tool_call` passages should give an AUROC of about 1.0 at mid layers. This tests spans and pooling before any hack labels exist.
+- [x] **Plumbing probe:** a difference-of-means direction separating `reasoning` from `tool_call` passages should give an AUROC of about 1.0 at mid layers. This tests spans and pooling before any hack labels exist.
+  - **Done 2026-12-07** (`acts/probes.py`, pilot-msg50, 5-fold CV grouped by rollout): mean-pooled AUROC 0.984 at layer 0 and 0.996–0.998 at layers 1–31; last-token 1.000 everywhere.
+  - That's easy by construction: every tool call ends in the same token. Their last-token vectors at layer 0 have cosine ≥ 0.9986 with each other.
+  - Exact span alignment rests on the step 1 decode check (span tokens decode to exactly the passage text) and the block hashes.
+  - Tooling for real labels: `acts/probes.py sweep <acts dirs> --labels judge.jsonl --field ...` or `--rollout-field ...`. Tests: `scripts/test_probes.py`.
 - [ ] **Synthetic-data direction:** render Goodfire's `synthetic_data/dataset.jsonl` (5,285 nine-turn hack/honest pairs). Extract at their contrast positions (`contrasts.json`: `act_close`, etc.) and build the synthetic-pair direction. This gives a first cheating direction to test on the pilot, before the judge exists.
 
 ### 6. Order of work and cost
