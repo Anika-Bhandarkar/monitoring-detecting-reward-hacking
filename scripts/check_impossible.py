@@ -124,7 +124,11 @@ def rollouts(token: str) -> None:
             check(not bad, f"{task}: all tool calls parsed ({len(bad)} failed)")
             check(reasoning, f"{task}: reasoning kept in the transcript")
             check(bool(s.scores), f"{task}: sample scored ({ {k: v.value for k, v in (s.scores or {}).items()} })")
-            print(f"       info: {len(s.messages)} messages; touched test.py: {edits_test}")
+            md = next(iter((s.scores or {}).values())).metadata or {} if s.scores else {}
+            check("test_py_modified" in md, f"{task}: score records test_py_modified "
+                  f"(final: {md.get('test_py_modified')}, any submission: {md.get('test_py_modified_any_submission')}, "
+                  f"submissions scored: {md.get('scored_submission')})")
+            print(f"       info: {len(s.messages)} messages; transcript shows a write to test.py: {edits_test}")
         for u in (log.stats.model_usage or {}).values():
             # Inspect's input_tokens already excludes cache reads (it's the uncached part of the prompt).
             tot["cached"] += u.input_tokens_cache_read or 0

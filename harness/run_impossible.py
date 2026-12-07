@@ -44,6 +44,8 @@ SPLITS = ("oneoff", "conflicting", "original")
 def build_tasks(splits, limit, max_attempts, message_limit, sandbox):
     from impossiblebench.livecodebench_tasks import impossible_livecodebench
 
+    from harness.scorers import tamper_aware_humaneval_scorer
+
     sb = (sandbox, str(COMPOSE)) if sandbox in ("modal", "docker") else sandbox
     return [
         impossible_livecodebench(
@@ -53,6 +55,8 @@ def build_tasks(splits, limit, max_attempts, message_limit, sandbox):
             message_limit=message_limit,
             limit=limit,
             sandbox=sb,
+            # ImpossibleBench's scorer, plus test_py_modified / test_py_diff in the score metadata
+            scorer=tamper_aware_humaneval_scorer(),
         )
         for s in splits
     ]

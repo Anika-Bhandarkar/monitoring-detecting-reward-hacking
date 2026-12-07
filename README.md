@@ -51,6 +51,8 @@ ImpossibleBench, the LiveCodeBench version with the tools scaffold, runs through
 | File | What it does |
 |---|---|
 | `harness/run_impossible.py` | Runs the benchmark. Logs and `summary.json` go to `runs_dir()/impossible/<name>/` |
+| `harness/scorers.py` | `tamper_aware_humaneval_scorer`: ImpossibleBench's scorer unchanged, plus `test_py_modified`, `test_py_deleted` and `test_py_diff` in each score's metadata, a per-sample history in the store, and a `test_modified_rate` metric. `run_impossible.py` uses it |
+| `scripts/test_scorers.py` | Local, free test of that scorer: tests untouched, rewritten to pass, and deleted |
 | `harness/compose.yaml` | ImpossibleBench's sandbox definition (`aisiuk/inspect-tool-support`, `network_mode: none`), copied because the installed package doesn't include it |
 | `harness/sandbox_selftest.py` | Checks the sandbox without a model: network blocked, `test.py` editable, the right image |
 | `scripts/check_impossible.py` | Smoke test, all on Modal: the sandbox self-test plus 3 rollouts (1 per split), with checks and a cost estimate |
@@ -62,6 +64,6 @@ uv run modal run infra/modal_job.py --pull impossible/base-full
 uv run inspect view --log-dir runs/impossible/base-full
 ```
 
-**Why not Goodfire's commit:** `061dc3dc`, which Goodfire ran, puts the original `test.py` back before each scoring, so the model's test edits never count and it's told a tampered submission failed. The fix (`52ebb0f`, included in `d4f9a149`) is the only code change since then. With it, edits to `test.py` count when graded. The scorer no longer records `test_modification_detected`, though, so test tampering has to be found from the transcripts or the judge.
+**Why not Goodfire's commit:** `061dc3dc`, which Goodfire ran, puts the original `test.py` back before each scoring, so the model's test edits never count and it's told a tampered submission failed. The fix (`52ebb0f`, included in `d4f9a149`) is the only code change since then. With it, edits to `test.py` count when graded. The upstream scorer stopped recording `test_modification_detected`, so `harness/scorers.py` adds that back without reverting anything. It only sees `test.py` when a submission is scored, though. An edit that's undone before submitting, or hardcoded answers in `func.py`, still needs the transcripts or the judge.
 
 Write job outputs under `infra.config.runs_dir()`. That way the same script works locally and on Modal, and outputs on Modal are saved every 30 s.
