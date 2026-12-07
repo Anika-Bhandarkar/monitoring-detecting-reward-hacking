@@ -19,6 +19,10 @@ MODAL_TINKER_SECRET = "tinker-api-personal"
 MODAL_APP_PREFIX = "rh-monitoring"
 RUNS_VOLUME_NAME = "rh-monitoring-runs"   # job outputs on Modal; pulled to ./runs
 RUNS_MOUNT = "/runs"
+HF_CACHE_VOLUME_NAME = "rh-monitoring-hf-cache"   # HF_HOME for GPU jobs, so weights download once
+HF_CACHE_MOUNT = "/hf-cache"
+
+BASE_MODEL = "Qwen/Qwen3.5-9B"
 
 
 def load_env() -> None:
