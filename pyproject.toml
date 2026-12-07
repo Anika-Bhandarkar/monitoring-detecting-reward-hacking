@@ -1,0 +1,15 @@
+[project]
+name = "rh-monitoring"
+version = "0.1.0"
+description = "Replicating Goodfire's activation probes for reward hacking on Qwen3.5-9B"
+requires-python = ">=3.12"
+dependencies = [
+    "datasets>=5.2.0",
+    "modal>=1.6.4",
+    "python-dotenv>=1.2.4",
+    "tinker>=0.39.0",
+    "tinker-cookbook>=0.6.1",
+]
+
+[tool.uv]
+package = false
