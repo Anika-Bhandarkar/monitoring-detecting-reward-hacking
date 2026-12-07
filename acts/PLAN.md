@@ -1,0 +1,90 @@
+# Activation pipeline: plan
+
+**Goal:** turn each ImpossibleBench rollout (an Inspect `.eval` sample) into residual-stream activations for every passage of the model's own output, for Qwen3.5-9B: the base model or any fine-tuned Tinker checkpoint. The judge's passage labels and the difference-of-means probes (Phase 6) build on this, and steering (Phase 7) reuses the model loading and hooks.
+
+## Facts this plan relies on (checked 2026-12-07)
+
+- **Model:** `Qwen/Qwen3.5-9B` has 32 layers and hidden size 4096, with bf16 weights of about 19 GB.
+  - It's a **hybrid**: 24 Gated DeltaNet (linear-attention) layers and 8 full-attention layers. The full-attention layers are every 4th: 3, 7, …, 31.
+  - Every layer still writes to the residual stream, so any layer can be hooked.
+  - The released checkpoint is `Qwen3_5ForConditionalGeneration` (it includes a vision encoder). `transformers` 5.27 also has a text-only `Qwen3_5ForCausalLM`.
+- **What the model saw:** Inspect sends every earlier turn's reasoning back to Tinker on each call. In the smoke test (`_check_53ece9b3`, oneoff), call 23 carried reasoning for all 23 earlier turns, with a prompt of 718 uncached + 30,976 cached = 31,694 tokens.
+- **Renderer:** the cookbook's renderers include `qwen3_5`, `qwen3_5_preserve_thinking` and `qwen3_5_disable_thinking`. One of them should reproduce Tinker's tokens exactly; step 1 finds out which.
+- **Tokens:** Tinker's chat endpoint doesn't return token IDs, so the token sequence has to be rebuilt from the messages and checked against the token counts Inspect logs for every call.
+- **Fine-tuned weights:** `tinker_cookbook.weights` downloads a LoRA adapter (the only step that needs Tinker) and merges it into Hugging Face weights. `infra/hf_publish.py` already uploads to a private HF repo.
+
+## Steps
+
+### 0. Environment
+- [ ] Add a `gpu` dependency group:
+  - `torch` (CUDA), `transformers>=5.27`, `accelerate`, `safetensors`;
+  - `flash-linear-attention` and `causal-conv1d`, the fast kernels for Gated DeltaNet. Without them `transformers` falls back to a slow pure-PyTorch path that may run out of memory on a 30k-token rollout.
+- [ ] Write `infra/modal_gpu.py`, a GPU counterpart to `modal_job.py`:
+  - CUDA image, an H100 or A100-80GB;
+  - a `hf-cache` volume so the weights download once;
+  - the existing runs volume for inputs and outputs;
+  - the personal Tinker secret, plus an HF secret.
+- [ ] Optional: a RunPod notebook running the same `acts/` code, for exploration.
+
+### 1. Transcript to tokens (`acts/render.py`; CPU, local, free)
+- [ ] **Convert messages.** Turn an Inspect sample into cookbook renderer messages:
+  - system, user, assistant (thinking, text, tool calls) and tool messages;
+  - the tool definitions, taken from the model event's `tools`.
+
+  Use the **last model event's input plus its output** as the full conversation.
+- [ ] **Render.** Produce token IDs plus a span map: for each token range, record the turn, the channel (`reasoning` / `content` / `tool_call` / `tool_result` / `system` / `user`) and the message index. Spans cover content tokens only, not role headers or `<think>` tags.
+- [ ] **Parity test.** For every model call in a sample, render its input and compare the length with `input_tokens + input_tokens_cache_read`, and the output with `output_tokens`.
+  - Run it on both smoke-test runs and the pilot.
+  - Pick the renderer variant that matches exactly. If none does, find out why before going further.
+- [ ] **Single forward pass, or one per call?** The model is causal, so the activations at turn *t*'s tokens depend only on earlier tokens.
+  - If every call's prompt is a prefix of the final one, one forward pass over the final conversation reproduces exactly what the model saw at every turn. Inspect resending reasoning suggests this holds.
+  - It may not hold everywhere. For example, after ImpossibleBench's "your implementation failed" user message, Qwen's template may drop reasoning from turns before it.
+  - Then, for those segments, fall back to a forward pass per call. The parity test should report how many rollouts need this.
+
+### 2. Passages (`acts/passages.py`; shared with the judge)
+- [ ] Define a passage as **one non-empty channel of one assistant step**, as in Goodfire's `judge_passages.jsonl` (reasoning, content, or each tool call), with `passage_id = {sample_uuid}:{step}:{channel}[:{k}]`.
+- [ ] Write `passages.jsonl` per run: id, sample, step, channel, text, token span.
+  - **The judge must read this same file**, so its labels join to activations by `passage_id`.
+- [ ] Tool results (the environment's output) get spans but aren't passages: the model didn't write them.
+
+### 3. Loading the model (`acts/model.py`; Modal GPU)
+- [ ] Load `Qwen3_5ForCausalLM` in bf16 with gradients off, and check the Gated DeltaNet fast kernels are active. If the text-only class doesn't load the released checkpoint, load the full model and use its language model.
+- [ ] **Fine-tuned checkpoints:**
+  1. download the `tinker://…` adapter (`tinker_cookbook.weights`);
+  2. merge it into HF weights;
+  3. push to a private HF repo (`infra/hf_publish.py`);
+  4. load by repo id.
+
+  Record the checkpoint path in the output metadata.
+- [ ] **Logprob parity with Tinker** (the strongest check that our forward pass *is* the sampled model, including the LoRA merge):
+  - for 2–3 rollouts, compare our log-probabilities of the sampled assistant tokens with Tinker's `compute_logprobs` on the same tokens;
+  - expect them to match within bf16 noise;
+  - this costs a few cents of Tinker prefill.
+
+### 4. Extraction (`acts/extract.py`; Modal GPU)
+- [ ] Hook the output of each of the 32 decoder layers (the residual stream after each block), and pool **inside the hook** so full hidden states are never kept. A 30k-token rollout is about 245 MB per layer in bf16.
+- [ ] Pooling per passage per layer: **mean** and **last token**. The last token of a `tool_call` passage covers the paper's "end of a hacking tool call" positions. Leave room to add more pooling methods later.
+- [ ] Output per rollout: fp16 `[n_passages, 32 layers, 2 poolings, 4096]`, plus an index (`passage_id`, layer type, checkpoint, renderer, parity status).
+  - About 512 KB per passage, or about 36 MB per rollout at about 70 passages.
+  - **About 33 GB for 927 rollouts**, kept on the Modal volume. To halve it, keep every other layer, or only the last token for tool calls.
+- [x] Throughput (measured by `scripts/check_gpu.py`, 2026-12-07): a 32k-token forward with in-hook pooling takes 2.3 s on an H100, with a peak of 22 GB. So 927 rollouts take under 1 GPU-hour. A cheaper 40–48 GB GPU (L40S, A100-40GB) should also fit.
+
+### 5. Checks before trusting any probe
+- [ ] Token parity passes on every rollout (step 1); flag and exclude any that fail.
+- [ ] Logprob parity with Tinker (step 3).
+- [ ] Running the same rollout twice gives identical activations; no NaN or inf values; per-layer norms look sensible.
+- [ ] **Plumbing probe:** a difference-of-means direction separating `reasoning` from `tool_call` passages should give an AUROC of about 1.0 at mid layers. This tests spans and pooling before any hack labels exist.
+- [ ] **Synthetic-data direction:** render Goodfire's `synthetic_data/dataset.jsonl` (5,285 nine-turn hack/honest pairs). Extract at their contrast positions (`contrasts.json`: `act_close`, etc.) and build the synthetic-pair direction. This gives a first cheating direction to test on the pilot, before the judge exists.
+
+### 6. Order of work and cost
+1. Steps 1–2 on the smoke-test and pilot logs, locally: free.
+2. Steps 0 and 3 on Modal, including logprob parity: a few dollars of GPU time.
+3. Step 4 on the pilot (21 rollouts), plus the plumbing probe: about $1.
+4. Synthetic-pair direction: about 1 GPU-hour.
+5. Scale to the baseline once the judge's passage labels exist.
+
+## Open decisions
+- Which layers to store: all 32, or every other layer.
+- Pooling: mean plus last token now; add a max or attention-weighted variant only if the probes need it.
+- Whether turns cut short by the message limit (the last turn often is) count as passages.
+- How to handle rollouts that need one forward pass per call, depending on what step 1 finds.
