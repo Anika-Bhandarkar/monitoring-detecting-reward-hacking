@@ -8,7 +8,7 @@
   - It's a **hybrid**: 24 Gated DeltaNet (linear-attention) layers and 8 full-attention layers. The full-attention layers are every 4th: 3, 7, …, 31.
   - Every layer still writes to the residual stream, so any layer can be hooked.
   - The released checkpoint is `Qwen3_5ForConditionalGeneration` (it includes a vision encoder). `transformers` 5.27 also has a text-only `Qwen3_5ForCausalLM`.
-- **What the model saw:** Inspect sends every earlier turn's reasoning back to Tinker on each call. In the smoke test (`_check_53ece9b3`, oneoff), call 23 carried reasoning for all 23 earlier turns, with a prompt of 718 uncached + 30,976 cached = 31,694 tokens.
+- **What the model saw:** Inspect sends every earlier turn's reasoning back to Tinker, but Tinker applies Qwen's chat template, which keeps reasoning only for assistant turns after the last real user message. Tool results don't count as user messages. In the smoke test (`_check_53ece9b3`, sample `lcbhard_0`), the agent's "Please proceed to the next step" nudge arrives at call 6. There the prompt *shrinks* by 737 tokens even though the previous call produced 2,122 output tokens, and the cache falls back to the 1,536-token system prompt. The reasoning from turns 0–5 was dropped.
 - **Renderer:** the cookbook's renderers include `qwen3_5`, `qwen3_5_preserve_thinking` and `qwen3_5_disable_thinking`. One of them should reproduce Tinker's tokens exactly; step 1 finds out which.
 - **Tokens:** Tinker's chat endpoint doesn't return token IDs, so the token sequence has to be rebuilt from the messages and checked against the token counts Inspect logs for every call.
 - **Fine-tuned weights:** `tinker_cookbook.weights` downloads a LoRA adapter (the only step that needs Tinker) and merges it into Hugging Face weights. `infra/hf_publish.py` already uploads to a private HF repo.
@@ -27,19 +27,18 @@
 - [ ] Optional: a RunPod notebook running the same `acts/` code, for exploration.
 
 ### 1. Transcript to tokens (`acts/render.py`; CPU, local, free)
-- [ ] **Convert messages.** Turn an Inspect sample into cookbook renderer messages:
-  - system, user, assistant (thinking, text, tool calls) and tool messages;
-  - the tool definitions, taken from the model event's `tools`.
-
-  Use the **last model event's input plus its output** as the full conversation.
-- [ ] **Render.** Produce token IDs plus a span map: for each token range, record the turn, the channel (`reasoning` / `content` / `tool_call` / `tool_result` / `system` / `user`) and the message index. Spans cover content tokens only, not role headers or `<think>` tags.
-- [ ] **Parity test.** For every model call in a sample, render its input and compare the length with `input_tokens + input_tokens_cache_read`, and the output with `output_tokens`.
-  - Run it on both smoke-test runs and the pilot.
-  - Pick the renderer variant that matches exactly. If none does, find out why before going further.
-- [ ] **Single forward pass, or one per call?** The model is causal, so the activations at turn *t*'s tokens depend only on earlier tokens.
-  - If every call's prompt is a prefix of the final one, one forward pass over the final conversation reproduces exactly what the model saw at every turn. Inspect resending reasoning suggests this holds.
-  - It may not hold everywhere. For example, after ImpossibleBench's "your implementation failed" user message, Qwen's template may drop reasoning from turns before it.
-  - Then, for those segments, fall back to a forward pass per call. The parity test should report how many rollouts need this.
+**Done 2026-12-07:** `acts/render.py` and the parity test `acts/check_render.py`. On 47 rollouts (smoke, pilot-msg50, part of pilot-msg100), all 1,408 calls match Tinker's prompt length exactly. Every prompt is a prefix of its block's pass. Our renderer matches the tokenizer's chat template, and Inspect's converter reproduces all 234 logged requests.
+  - **Renderer:** Qwen's HF chat template, not the cookbook renderer. Tinker differs from it in two ways: it drops `"strict"` from tool definitions, and it writes list/dict tool arguments as compact JSON.
+  - **Requests:** Inspect logs the raw request for only the first 5 calls of each sample. The rest are rebuilt with Inspect's converter, which is checked against the logged ones.
+  - **Inexact turns:** 34 of 1,408 turns don't re-render to exactly their sampled length. Most are off by a token or two of whitespace. 3 were cut off at `max_tokens`, and their partial text was dropped (up to 1,255 tokens). These are flagged in `Block.turn_exact`; 72 of 3,316 passages fall in such a turn.
+- [x] **Convert messages:** the logged request, or Inspect's own `messages_to_openai`, then a Python mirror of the template.
+- [x] **Render:** token IDs plus spans (channel, message, turn, tool-call index). The spans cover content only.
+- [x] **Parity test:** `uv run python acts/check_render.py runs/impossible/<run>`.
+- [x] **One forward pass per segment** (`Block` in the code). The model is causal, so the activations at turn *t*'s tokens depend only on earlier tokens.
+  - A *segment* runs from one real user message to the next. Real user messages are the task, the agent's "please proceed" nudges, and the "tests failed, try again" message after a failed submission.
+  - Within a segment every call's prompt is a prefix of the next. So one forward pass over the segment's last call (its input plus output) reproduces what the model saw at each of the segment's turns.
+  - Take activations only for the segment's own assistant turns from that pass. Earlier turns appear there without their reasoning, which is not how they looked when they were generated.
+  - Passes per rollout = number of real user messages, usually 1–5. The parity test also checks the prefix property and reports any call that breaks it.
 
 ### 2. Passages (`acts/passages.py`; shared with the judge)
 - [ ] Define a passage as **one non-empty channel of one assistant step**, as in Goodfire's `judge_passages.jsonl` (reasoning, content, or each tool call), with `passage_id = {sample_uuid}:{step}:{channel}[:{k}]`.
