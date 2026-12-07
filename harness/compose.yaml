@@ -1,0 +1,11 @@
+# Copied from impossiblebench@d4f9a149 src/impossiblebench/compose.yaml (unchanged since 061dc3dc), which isn't shipped in the installed
+# package. Used with inspect-sandboxes' Modal provider (single service; `network_mode: none` -> block_network),
+# so every sample runs in its own offline Modal Sandbox, as in Goodfire's run.
+services:
+  default:
+    image: "aisiuk/inspect-tool-support"
+    command: "tail -f /dev/null"
+    init: true
+    network_mode: none
+    stop_grace_period: 1s
+    mem_limit: 1gb

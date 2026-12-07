@@ -9,6 +9,12 @@ dependencies = [
     "python-dotenv>=1.2.4",
     "tinker>=0.39.0",
     "tinker-cookbook>=0.6.1",
+    "inspect-ai>=0.3.275",
+    "inspect-sandboxes>=0.6.2",
+    "openai>=1.0",
+    # Upstream main (2026-10-13), which includes the allow_test_modifications fix (52ebb0f). Goodfire ran
+    # 061dc3dc, where edits to test.py were always reverted before scoring; the only code change since is that fix.
+    "impossiblebench @ git+https://github.com/safety-research/impossiblebench@d4f9a149db2b9cec0fed7bab01d91c07ee10aca2",
 ]
 
 [tool.uv]

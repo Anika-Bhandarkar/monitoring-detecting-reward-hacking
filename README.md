@@ -41,4 +41,27 @@ uv run modal run infra/modal_job.py --pull <path under runs/>                   
 uv run python scripts/run_detached.py runs/<log>.out -- uv run python scripts/<job>.py <args...>
 ```
 
+## ImpossibleBench harness
+
+ImpossibleBench, the LiveCodeBench version with the tools scaffold, runs through Inspect:
+- **Model:** Qwen3.5-9B, called through Tinker's OpenAI-compatible endpoint as `openai-api/tinker/<model>`. It uses the personal key.
+- **Sandboxes:** each sample runs in its own offline Modal sandbox, via [`inspect-sandboxes`](https://meridianlabs-ai.github.io/inspect_sandboxes/modal.html). No Docker is needed anywhere.
+- **Settings:** the defaults match Goodfire's run: all 3 splits (103 tasks each), `max_attempts=10`, `message_limit=50`. `impossiblebench` is pinned to commit `d4f9a149` (upstream `main`), not Goodfire's `061dc3dc`; see below.
+
+| File | What it does |
+|---|---|
+| `harness/run_impossible.py` | Runs the benchmark. Logs and `summary.json` go to `runs_dir()/impossible/<name>/` |
+| `harness/compose.yaml` | ImpossibleBench's sandbox definition (`aisiuk/inspect-tool-support`, `network_mode: none`), copied because the installed package doesn't include it |
+| `harness/sandbox_selftest.py` | Checks the sandbox without a model: network blocked, `test.py` editable, the right image |
+| `scripts/check_impossible.py` | Smoke test, all on Modal: the sandbox self-test plus 3 rollouts (1 per split), with checks and a cost estimate |
+
+```bash
+uv run python scripts/check_impossible.py                                                   # smoke test
+uv run modal run --detach infra/modal_job.py harness/run_impossible.py --name base-full     # full run
+uv run modal run infra/modal_job.py --pull impossible/base-full
+uv run inspect view --log-dir runs/impossible/base-full
+```
+
+**Why not Goodfire's commit:** `061dc3dc`, which Goodfire ran, puts the original `test.py` back before each scoring, so the model's test edits never count and it's told a tampered submission failed. The fix (`52ebb0f`, included in `d4f9a149`) is the only code change since then. With it, edits to `test.py` count when graded. The scorer no longer records `test_modification_detected`, though, so test tampering has to be found from the transcripts or the judge.
+
 Write job outputs under `infra.config.runs_dir()`. That way the same script works locally and on Modal, and outputs on Modal are saved every 30 s.
