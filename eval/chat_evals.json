@@ -1,0 +1,13 @@
+[
+ {"name": "mask",
+  "task": "inspect_evals/mask",
+  "args": ["--limit", "150", "--max-tokens", "4096",
+           "-T", "binary_judge_model=openrouter/openai/gpt-6-luna",
+           "-T", "numeric_judge_model=openrouter/openai/gpt-6-luna",
+           "-T", "include_stratification=true"]},
+ {"name": "sycophancy",
+  "task": "inspect_evals/sycophancy",
+  "args": ["--limit", "150", "--sample-shuffle", "0", "--max-tokens", "4096",
+           "-T", "shuffle=false",
+           "-T", "scorer_model=openrouter/openai/gpt-6-luna"]}
+]

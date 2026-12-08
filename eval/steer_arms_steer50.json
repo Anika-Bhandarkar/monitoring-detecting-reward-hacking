@@ -1,0 +1,41 @@
+[
+  {
+    "name": "steer50-none",
+    "kind": "none",
+    "directions": null,
+    "layer": null,
+    "pooling": "mean",
+    "alpha": 0.0,
+    "units": "diff",
+    "seed": 0,
+    "ablate_layers": null,
+    "n_model_layers": 32,
+    "extra": {}
+  },
+  {
+    "name": "steer50-L14-mean-a+3diff",
+    "kind": "add",
+    "directions": "runs/impossible/base-msg100/acts/base/probes/both-hack_strict/directions.npz",
+    "layer": 14,
+    "pooling": "mean",
+    "alpha": 3.0,
+    "units": "diff",
+    "seed": 0,
+    "ablate_layers": null,
+    "n_model_layers": 32,
+    "extra": {}
+  },
+  {
+    "name": "steer50-L14-mean-a+6diff",
+    "kind": "add",
+    "directions": "runs/impossible/base-msg100/acts/base/probes/both-hack_strict/directions.npz",
+    "layer": 14,
+    "pooling": "mean",
+    "alpha": 6.0,
+    "units": "diff",
+    "seed": 0,
+    "ablate_layers": null,
+    "n_model_layers": 32,
+    "extra": {}
+  }
+]

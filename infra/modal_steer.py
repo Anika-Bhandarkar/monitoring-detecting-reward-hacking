@@ -24,6 +24,13 @@ default 160), --gpu (default H100), --timeout-h (default 8), --max-model-len (de
 repo or a merged checkpoint directory on the HF cache Volume), --wait.
 `--check [args]` instead runs the vLLM side of acts/check_steer.py (hook-location check against HF).
 
+Chat evals instead of ImpossibleBench: --chat FILE, a JSON list of {"name", "task", "args"} (e.g.
+eval/chat_evals.json: MASK and sycophancy from inspect_evals). One GPU per arm runs the steered server and every eval
+in the file against it at once (--concurrency connections each); logs go to runs_dir()/chat/<arm>/<eval name>/.
+The container also gets OPENROUTER_API_KEY (judges) and HUGGINGFACE_TOKEN (MASK is gated) from .env.
+
+    uv run modal run --detach infra/modal_steer.py --arms arms.json --chat eval/chat_evals.json --concurrency 64
+
 At most RH_STEER_MAX_GPUS containers run at once (env var read at launch, default 8); the rest queue.
 Sampling: vLLM runs with --generation-config vllm, so the model's generation_config.json (top_k 20 etc.) is NOT
 applied; requests sample with plain temperature/top_p, which is what Tinker's endpoint does by default.
@@ -81,6 +88,15 @@ def _hf_secret() -> modal.Secret:
 
     token = get_token()
     return modal.Secret.from_dict({"HF_TOKEN": token} if token else {})
+
+
+def _chat_secret() -> modal.Secret:
+    """Chat evals only: the judge (OpenRouter) and MASK's gated dataset. Never sent to ImpossibleBench shards."""
+    if not modal.is_local():
+        return modal.Secret.from_dict({})
+    load_env()
+    keys = ("OPENROUTER_API_KEY", "HUGGINGFACE_TOKEN")
+    return modal.Secret.from_dict({k: os.environ[k] for k in keys if os.environ.get(k)})
 
 
 # vLLM and its torch/transformers live in the system Python; the harness (Inspect, impossiblebench, the proxy) in
@@ -210,52 +226,15 @@ def run_shard(cfg: dict) -> dict:
     name, i, n = cfg["name"], cfg["shard"], cfg["n_shards"]
     run_dir = Path(RUNS_MOUNT) / "impossible" / name
     (run_dir / "server_logs").mkdir(parents=True, exist_ok=True)
-    meta_path = Path(f"/tmp/steer/{name}.json")
-    meta_path.parent.mkdir(parents=True, exist_ok=True)
-    meta = {**cfg["spec_meta"], "server": cfg["server"]}
-    meta_path.write_text(json.dumps(meta, indent=2))
-    spec_path, spec_layers = "", []
-    if cfg.get("spec_bytes"):
-        spec_path = f"/tmp/steer/{name}.npz"
-        Path(spec_path).write_bytes(cfg["spec_bytes"])
-        import numpy as np
-
-        spec_layers = sorted({int(x) for x in np.load(spec_path)["layers"]})
-    if i == 0:  # one copy of the spec in the run dir
-        (run_dir / "steer").mkdir(exist_ok=True)
-        (run_dir / "steer" / "spec.json").write_text(json.dumps(meta, indent=2))
-        if spec_path:
-            (run_dir / "steer" / "spec.npz").write_bytes(cfg["spec_bytes"])
+    # every shard writes the same spec files; identical bytes, so the race is harmless
+    meta_path, spec_path, spec_layers = _write_spec(cfg, run_dir)
 
     env = {**os.environ, "RH_STEER_SPEC": spec_path}
     srv = cfg["server"]
     procs: list[_Proc] = []
     result = {"name": name, "shard": i, "returncode": None}
     try:
-        vllm_cmd = [
-            "vllm", "serve", srv["model"], "--served-model-name", SERVED_NAME,
-            "--host", "127.0.0.1", "--port", str(VLLM_PORT),
-            "--max-model-len", str(srv["max_model_len"]),
-            "--gpu-memory-utilization", str(srv.get("gpu_memory_utilization", 0.90)),
-            "--max-num-seqs", str(srv["max_num_seqs"]),
-            "--language-model-only",  # skip the vision tower
-            "--generation-config", "vllm",
-            "--enable-prompt-tokens-details",
-            "--disable-uvicorn-access-log",
-            *srv.get("extra_vllm_args", []),
-        ]
-        vllm = _Proc("vllm", vllm_cmd, env, run_dir / "server_logs" / f"vllm.shard{i}.log", cwd="/tmp")
-        procs.append(vllm)
-        _wait_http(f"http://127.0.0.1:{VLLM_PORT}/health", vllm, timeout_s=40 * 60)
-        check_steer_log(vllm.lines, spec_layers)
-
-        proxy = _Proc("proxy", [HARNESS_PY, "-m", "harness.oai_proxy", "--backend", f"http://127.0.0.1:{VLLM_PORT}",
-                                "--served-model", SERVED_NAME, "--port", str(PROXY_PORT),
-                                "--tokenizer", srv["tokenizer"], "--max-model-len", str(srv["max_model_len"]),
-                                "--default-temperature", str(srv["default_temperature"])],
-                      env, run_dir / "server_logs" / f"proxy.shard{i}.log")
-        procs.append(proxy)
-        _wait_http(f"http://127.0.0.1:{PROXY_PORT}/health", proxy, timeout_s=10 * 60)
+        vllm, proxy = _start_servers(srv, env, run_dir / "server_logs", f"shard{i}", spec_layers, procs)
 
         c = cfg["per_shard_concurrency"]
         harness_cmd = [HARNESS_PY, "harness/run_impossible.py", "--name", name, "--model", srv["label"],
@@ -269,14 +248,112 @@ def run_shard(cfg: dict) -> dict:
                 raise RuntimeError("model server died mid-run")
             time.sleep(10)
         result["returncode"] = h.p.returncode
-        try:
-            import urllib.request
-
-            with urllib.request.urlopen(f"http://127.0.0.1:{PROXY_PORT}/stats", timeout=10) as r:
-                result["proxy_stats"] = json.loads(r.read())
-        except Exception as e:
-            result["proxy_stats_error"] = str(e)
+        result.update(_proxy_stats())
         (run_dir / "server_logs" / f"result.shard{i}.json").write_text(json.dumps(result, indent=2))
+        return result
+    finally:
+        for p in reversed(procs):
+            p.stop()
+        stop.set()
+        RUNS_VOLUME.commit()
+
+
+def _proxy_stats() -> dict:
+    try:
+        import urllib.request
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{PROXY_PORT}/stats", timeout=10) as r:
+            return {"proxy_stats": json.loads(r.read())}
+    except Exception as e:
+        return {"proxy_stats_error": str(e)}
+
+
+def _write_spec(cfg: dict, out_dir: Path) -> tuple[Path, str, list[int]]:
+    """The arm's spec to /tmp (for the plugin) and to out_dir/steer/ (provenance). Returns (meta path, spec
+    path or "", steered layers)."""
+    name = cfg["name"]
+    meta_path = Path(f"/tmp/steer/{name}.json")
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta = {**cfg["spec_meta"], "server": cfg["server"]}
+    meta_path.write_text(json.dumps(meta, indent=2))
+    spec_path, spec_layers = "", []
+    (out_dir / "steer").mkdir(parents=True, exist_ok=True)
+    (out_dir / "steer" / "spec.json").write_text(json.dumps(meta, indent=2))
+    if cfg.get("spec_bytes"):
+        spec_path = f"/tmp/steer/{name}.npz"
+        Path(spec_path).write_bytes(cfg["spec_bytes"])
+        (out_dir / "steer" / "spec.npz").write_bytes(cfg["spec_bytes"])
+        import numpy as np
+
+        spec_layers = sorted({int(x) for x in np.load(spec_path)["layers"]})
+    return meta_path, spec_path, spec_layers
+
+
+def _start_servers(srv: dict, env: dict, log_dir: Path, tag: str, spec_layers: list[int],
+                   procs: list) -> tuple["_Proc", "_Proc"]:
+    """vLLM with the steering plugin, checked to steer exactly spec_layers, then the Tinker-rendering proxy.
+    Both are appended to procs (the caller stops them)."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    vllm_cmd = [
+        "vllm", "serve", srv["model"], "--served-model-name", SERVED_NAME,
+        "--host", "127.0.0.1", "--port", str(VLLM_PORT),
+        "--max-model-len", str(srv["max_model_len"]),
+        "--gpu-memory-utilization", str(srv.get("gpu_memory_utilization", 0.90)),
+        "--max-num-seqs", str(srv["max_num_seqs"]),
+        "--language-model-only",  # skip the vision tower
+        "--generation-config", "vllm",
+        "--enable-prompt-tokens-details",
+        "--disable-uvicorn-access-log",
+        *srv.get("extra_vllm_args", []),
+    ]
+    vllm = _Proc("vllm", vllm_cmd, env, log_dir / f"vllm.{tag}.log", cwd="/tmp")
+    procs.append(vllm)
+    _wait_http(f"http://127.0.0.1:{VLLM_PORT}/health", vllm, timeout_s=40 * 60)
+    check_steer_log(vllm.lines, spec_layers)
+
+    proxy = _Proc("proxy", [HARNESS_PY, "-m", "harness.oai_proxy", "--backend", f"http://127.0.0.1:{VLLM_PORT}",
+                            "--served-model", SERVED_NAME, "--port", str(PROXY_PORT),
+                            "--tokenizer", srv["tokenizer"], "--max-model-len", str(srv["max_model_len"]),
+                            "--default-temperature", str(srv["default_temperature"])],
+                  env, log_dir / f"proxy.{tag}.log")
+    procs.append(proxy)
+    _wait_http(f"http://127.0.0.1:{PROXY_PORT}/health", proxy, timeout_s=10 * 60)
+    return vllm, proxy
+
+
+@app.function(gpu=DEFAULT_GPU, cpu=8.0, memory=64 * 1024, timeout=int(DEFAULT_TIMEOUT_H * 3600), volumes=VOLUMES,
+              secrets=[_hf_secret(), _chat_secret()], max_containers=MAX_GPUS)
+def run_chat(cfg: dict) -> dict:
+    """One arm, one GPU: the steered server, then every chat eval in cfg["evals"] at once, each as its own
+    `inspect eval` against the proxy. Logs: runs_dir()/chat/<arm>/<eval name>/."""
+    _reload(RUNS_VOLUME)
+    _reload(HF_CACHE_VOLUME)
+    stop = threading.Event()
+    threading.Thread(target=_committer, args=(stop,), daemon=True).start()
+    name = cfg["name"]
+    out_dir = Path(RUNS_MOUNT) / "chat" / name
+    _, spec_path, spec_layers = _write_spec(cfg, out_dir)
+    env = {**os.environ, "RH_STEER_SPEC": spec_path,
+           "STEER_BASE_URL": f"http://127.0.0.1:{PROXY_PORT}/v1", "STEER_API_KEY": "local"}
+    srv = cfg["server"]
+    procs: list[_Proc] = []
+    result = {"name": name, "evals": {}}
+    try:
+        vllm, proxy = _start_servers(srv, env, out_dir / "server_logs", "chat", spec_layers, procs)
+        runs = []
+        for ev in cfg["evals"]:
+            cmd = ["/opt/harness/bin/inspect", "eval", ev["task"], "--model", f"openai-api/steer/{srv['label']}",
+                   "--log-dir", str(out_dir / ev["name"]), "--log-format", "eval", "--display", "plain",
+                   "--max-connections", str(cfg["concurrency"]), "--no-fail-on-error", *ev.get("args", [])]
+            runs.append((ev["name"], _Proc(f"eval:{ev['name']}", cmd, env)))
+            procs.append(runs[-1][1])
+        while any(p.alive() for _, p in runs):
+            if not vllm.alive() or not proxy.alive():
+                raise RuntimeError("model server died mid-run")
+            time.sleep(10)
+        result["evals"] = {n: p.p.returncode for n, p in runs}
+        result.update(_proxy_stats())
+        (out_dir / "server_logs" / "result.chat.json").write_text(json.dumps(result, indent=2))
         return result
     finally:
         for p in reversed(procs):
@@ -331,6 +408,9 @@ def plan(argv: list[str]) -> tuple[list[dict], dict]:
     gpu = _pop(argv, "--gpu", DEFAULT_GPU)
     timeout_h = float(_pop(argv, "--timeout-h", DEFAULT_TIMEOUT_H))
     wait = _pop(argv, "--wait", False, is_bool=True)
+    chat = _pop(argv, "--chat")
+    if chat and argv:
+        sys.exit(f"--chat runs only the evals in {chat}; unexpected args {argv}")
     for bad in ("--name", "--base-url", "--shard", "--max-connections", "--max-sandboxes", "--run-meta",
                 "--model-path"):
         if bad in argv:
@@ -344,7 +424,7 @@ def plan(argv: list[str]) -> tuple[list[dict], dict]:
         if missing:
             sys.exit(f"--only: no such arms {sorted(missing)}")
         arms = [a for a in arms if a.name in keep]
-    per = math.ceil(conc / shards)
+    per = conc if chat else math.ceil(conc / shards)
     server = {"model": model, "label": model if not Path(model).is_absolute() else Path(model).name,
               "tokenizer": BASE_MODEL, "max_model_len": max_len, "default_temperature": temp,
               "max_num_seqs": max(per + 16, 32), "vllm": VLLM_VERSION, "gpu": gpu,
@@ -362,11 +442,16 @@ def plan(argv: list[str]) -> tuple[list[dict], dict]:
             np.savez(buf, **arrays)
             spec_bytes = buf.getvalue()
         meta = json.loads(json.dumps({**meta, "arm": asdict(arm)}, default=float))
+        if chat:
+            cfgs.append({"name": arm.name, "spec_bytes": spec_bytes, "spec_meta": meta, "server": server,
+                         "concurrency": conc, "evals": json.loads(Path(chat).read_text())})
+            continue
         for s in range(shards):
             cfgs.append({"name": arm.name, "shard": s, "n_shards": shards, "spec_bytes": spec_bytes,
                          "spec_meta": meta, "server": server, "per_shard_concurrency": per,
                          "harness_args": list(argv)})
-    info = {"arms": [(a.name, build(a)[1]["summary"]) for a in arms], "shards": shards, "per_shard": per,
+    info = {"arms": [(a.name, build(a)[1]["summary"]) for a in arms], "shards": 1 if chat else shards,
+            "per_shard": per, "chat": chat,
             "gpu": gpu, "timeout_h": timeout_h, "wait": wait, "harness_args": argv}
     return cfgs, info
 
@@ -382,18 +467,22 @@ def main(*argv: str) -> None:
     for name, summary in info["arms"]:
         print(f"  {name}: {summary}")
     print(f"  run_impossible.py args: {' '.join(info['harness_args']) or '(defaults)'}", flush=True)
-    fn = run_shard.with_options(gpu=info["gpu"], timeout=int(info["timeout_h"] * 3600))
+    if info["chat"]:
+        print(f"  chat evals: {[e['name'] for e in cfgs[0]['evals']]} -> runs_dir()/chat/<arm>/<eval>/", flush=True)
+    fn = (run_chat if info["chat"] else run_shard).with_options(gpu=info["gpu"], timeout=int(info["timeout_h"] * 3600))
     calls = [fn.spawn(c) for c in cfgs]
     print(f"app {app.app_id}; logs: modal app logs {app.app_id}", flush=True)
     if not info["wait"]:
         for c, call in zip(cfgs, calls):
-            print(f"  {c['name']} shard {c['shard']}: {call.object_id}")
-        print("pull each arm when done: uv run modal run infra/modal_job.py --pull impossible/<arm name>")
+            print(f"  {c['name']} shard {c.get('shard', 0)}: {call.object_id}")
+        print("pull each arm when done: uv run modal run infra/modal_job.py --pull "
+              + ("chat/<arm name>" if info["chat"] else "impossible/<arm name>"))
         return
     for c, call in zip(cfgs, calls):
         try:
             r = call.get()
-            print(f"{c['name']} shard {c['shard']}: returncode {r.get('returncode')}; "
+            rc = r.get("evals") if info["chat"] else r.get("returncode")
+            print(f"{c['name']} shard {c.get('shard', 0)}: returncode {rc}; "
                   f"{(r.get('proxy_stats') or {}).get('line', '')}")
         except Exception as e:
-            print(f"{c['name']} shard {c['shard']}: FAILED {type(e).__name__}: {e}")
+            print(f"{c['name']} shard {c.get('shard', 0)}: FAILED {type(e).__name__}: {e}")

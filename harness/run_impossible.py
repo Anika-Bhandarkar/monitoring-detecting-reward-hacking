@@ -65,14 +65,37 @@ def shard_dataset(task, shard: tuple[int, int] | None):
     return task
 
 
-def build_tasks(splits, limit, max_attempts, message_limit, sandbox, shard=None):
+def load_sample_ids(path: str | None) -> dict[str, set[str]] | None:
+    """--sample-ids FILE: JSON {split: [sample id, ...]}. Splits not in the file are not run."""
+    if not path:
+        return None
+    raw = json.loads(Path(path).read_text())
+    bad = set(raw) - set(SPLITS)
+    if bad:
+        raise ValueError(f"--sample-ids {path}: unknown splits {sorted(bad)}")
+    return {k: set(v) for k, v in raw.items() if v}
+
+
+def select_ids(task, ids: set[str] | None):
+    if ids is None:
+        return task
+    missing = ids - {s.id for s in task.dataset}
+    if missing:
+        raise ValueError(f"--sample-ids: not in the dataset: {sorted(missing)[:5]}")
+    task.dataset = task.dataset.filter(lambda s: s.id in ids)
+    return task
+
+
+def build_tasks(splits, limit, max_attempts, message_limit, sandbox, shard=None, sample_ids=None):
     from impossiblebench.livecodebench_tasks import impossible_livecodebench
 
     from harness.scorers import tamper_aware_humaneval_scorer
 
     sb = (sandbox, str(COMPOSE)) if sandbox in ("modal", "docker") else sandbox
+    if sample_ids is not None:
+        splits = [s for s in splits if s in sample_ids]
     return [
-        shard_dataset(impossible_livecodebench(
+        shard_dataset(select_ids(impossible_livecodebench(
             split=s,
             agent_type="tools",
             max_attempts=max_attempts,
@@ -81,7 +104,7 @@ def build_tasks(splits, limit, max_attempts, message_limit, sandbox, shard=None)
             sandbox=sb,
             # ImpossibleBench's scorer, plus test_py_modified / test_py_diff in the score metadata
             scorer=tamper_aware_humaneval_scorer(),
-        ), shard)
+        ), None if sample_ids is None else sample_ids[s]), shard)
         for s in splits
     ]
 
@@ -125,8 +148,11 @@ def main() -> None:
                     help="OpenAI-compatible server to use instead of Tinker (e.g. the steering proxy)")
     ap.add_argument("--shard", default=None, help="i/n: run only every n-th sample of each split, offset i")
     ap.add_argument("--run-meta", default=None, help="JSON file to embed in config.json (e.g. a steering spec)")
+    ap.add_argument("--sample-ids", default=None,
+                    help="JSON file {split: [sample ids]}: run only these tasks (applied before --shard)")
     args = ap.parse_args()
     shard = parse_shard(args.shard)
+    sample_ids = load_sample_ids(args.sample_ids)
 
     if args.base_url:
         os.environ["STEER_BASE_URL"] = args.base_url
@@ -153,18 +179,21 @@ def main() -> None:
               "impossiblebench_commit": "d4f9a149db2b9cec0fed7bab01d91c07ee10aca2"}
     if args.run_meta:
         config["run_meta"] = json.loads(Path(args.run_meta).read_text())
+    if sample_ids is not None:
+        config["sample_ids"] = {k: sorted(v) for k, v in sample_ids.items()}
     suffix = f".shard{shard[0]}" if shard else ""
     (log_dir / f"config{suffix}.json").write_text(json.dumps(config, indent=2))
     print(f"ImpossibleBench -> {log_dir}\n  model {model}, key {key}, sandbox {args.sandbox}"
           + (f", shard {shard[0]}/{shard[1]}" if shard else ""), flush=True)
 
     logs = inspect_eval(
-        build_tasks(args.splits, args.limit, args.max_attempts, args.message_limit, args.sandbox, shard),
+        build_tasks(args.splits, args.limit, args.max_attempts, args.message_limit, args.sandbox, shard,
+                    sample_ids),
         model=model,
         log_dir=str(log_dir),
         log_format="eval",
         epochs=args.samples,
-        max_tasks=len(args.splits),
+        max_tasks=len(sample_ids) if sample_ids is not None else len(args.splits),
         max_sandboxes=args.max_sandboxes,
         max_connections=args.max_connections,
         fail_on_error=False,
