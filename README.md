@@ -41,6 +41,23 @@ uv run modal run infra/modal_job.py --pull <path under runs/>                   
 uv run python scripts/run_detached.py runs/<log>.out -- uv run python scripts/<job>.py <args...>
 ```
 
+### GPU jobs (activations, steering)
+
+| File | What it does |
+|---|---|
+| `infra/modal_gpu.py` | Runs any repo script on a Modal GPU (default H100, 4 h timeout) with the runs Volume and an HF cache Volume; `--prefetch` downloads weights on a CPU container |
+| `infra/modal_gpu_requirements.txt` | Pinned GPU container deps (main deps + the `gpu` group, CUDA torch); regenerate after changing deps (command in the file) |
+| `scripts/check_gpu.py` | Smoke test: loads Qwen3.5-9B text-only, greedy sanity, hooks on all 32 layers, FLA kernels active, a 32k-token forward's time and memory, determinism |
+
+The `gpu` dependency group (`uv sync --group gpu`) adds `transformers`, `accelerate`, `peft` and, on Linux,
+`flash-linear-attention` (Triton kernels for the Gated DeltaNet layers).
+
+```bash
+uv run modal run infra/modal_gpu.py --prefetch                          # once: base weights -> HF cache Volume
+uv run modal run infra/modal_gpu.py --wait scripts/check_gpu.py         # GPU smoke test (~$0.50)
+uv run modal run --detach infra/modal_gpu.py --gpu H100 --timeout-h 2 scripts/<job>.py <args...>
+```
+
 ## ImpossibleBench harness
 
 ImpossibleBench, the LiveCodeBench version with the tools scaffold, runs through Inspect:
