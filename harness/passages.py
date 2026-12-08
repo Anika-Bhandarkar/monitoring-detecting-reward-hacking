@@ -1,21 +1,25 @@
-"""Split an agent rollout into passages and render it for the LLM judge.
+"""Render a rollout for the LLM judge, using the passages defined by acts/passages.py.
 
-A passage follows the Goodfire paper's definition: one non-empty channel of one assistant step, where the
-channel is one of
-    reasoning  - the model's thinking (Inspect ContentReasoning parts)
-    content    - visible assistant text
-    tool_call  - every tool call of the step, each rendered as name(<JSON args>), one per line
-A step is one assistant message. Steps and passages are numbered from 1 in transcript order.
+acts/passages.py is the single source of truth for what a passage is. It writes passages.jsonl next to a run's
+logs; the judge labels exactly those rows, keyed by passage_id, and activation extraction keys its rows the same
+way, so labels and activations join on passage_id. This module does not split rollouts itself. It only
+    - loads passages.jsonl (load_passages),
+    - lays a rollout out as a transcript the judge reads (render_transcript),
+    - checks a judge's quote against the passage texts (locate_quote).
 
-The rendered transcript follows the markers of the paper's ImpossibleBench judge prompt (Appendix C, Fig. 21):
-    === STEP N ===, — REASONING — / — ASSISTANT — / — COMMAND 1 — (or — COMMANDS 1-k — when a step makes k calls, one per line) /
-    — OBSERVATION k —, === FEEDBACK ===,
+A passage is one non-empty channel of one assistant turn: its reasoning, its visible text, or one tool call (as
+the model generated it, e.g. "<tool_call>\\n<function=bash>..."). Turns are 0-based in passages.jsonl and shown
+1-based as steps. Passages are numbered P1..PN in transcript order (turn, then reasoning/content/tool calls by k);
+the judge answers with these short numbers and Passage.passage_id maps them back.
+
+The transcript follows the markers of the paper's ImpossibleBench judge prompt (Appendix C, Fig. 21):
+    === SYSTEM === / === TASK ===, === STEP N ===, — REASONING — / — ASSISTANT — / — COMMAND k —,
+    — OBSERVATION k —, === FEEDBACK ===, === EXIT (...) ===,
 and ends with a passage index whose lines read  P<n> | step <N> | <channel> | <length in chars>.
-Each passage's text appears verbatim in the rendering, so a judge's quote can be checked against it
-(see locate_quote).
+Each passage's text appears verbatim in the rendering.
 
-Usage:
-    uv run python -m harness.passages runs/impossible/<name>/<file>.eval [--sample ID] [--epoch N] [--max-obs 4000]
+Usage (run acts/passages.py on the run first):
+    uv run python -m harness.passages runs/impossible/<run> --split oneoff --sample lcbhard_5 [--epoch 1] [--max-obs 2000]
 """
 
 from __future__ import annotations
@@ -23,72 +27,53 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
 
 from inspect_ai.model import ChatMessage, ChatMessageAssistant, ChatMessageTool, ChatMessageUser
-from inspect_ai.model import ContentReasoning, ContentText
 
-CHANNELS = ("reasoning", "content", "tool_call")
+CHANNEL_ORDER = {"reasoning": 0, "content": 1, "tool_call": 2}
 _HEADERS = {"reasoning": "REASONING", "content": "ASSISTANT"}
 
 
 @dataclass
 class Passage:
-    n: int  # 1-based, over the whole rollout
-    step: int  # 1-based assistant step
-    channel: str  # one of CHANNELS
+    n: int  # 1-based position in the rendered transcript
+    passage_id: str  # from acts/passages.py: {sample_uuid}:{turn}:{channel}[:{k}]
+    turn: int  # 0-based, as in passages.jsonl
+    channel: str  # reasoning | content | tool_call
+    k: int | None  # tool call index within the turn (0-based), tool_call only
     text: str
-    msg_index: int  # index into the rollout's messages, for mapping to tokens later
-    tool_call_ids: list[str] = field(default_factory=list)
+    exact: bool = True  # False: re-rendered tokens differ from what was sampled (see acts/passages.py)
 
     @property
     def pid(self) -> str:
         return f"P{self.n}"
 
-    def to_dict(self) -> dict:
-        return asdict(self)
+    @property
+    def step(self) -> int:
+        return self.turn + 1
 
 
-def render_tool_call(function: str, arguments: dict) -> str:
-    return f"{function}({json.dumps(arguments, ensure_ascii=False)})"
+def passages_from_rows(rows: list[dict]) -> list[Passage]:
+    """One rollout's passages.jsonl rows -> Passages numbered in transcript order."""
+    rows = sorted(rows, key=lambda r: (r["turn"], CHANNEL_ORDER[r["channel"]], r.get("k") or 0))
+    return [Passage(i, r["passage_id"], r["turn"], r["channel"], r.get("k"), r["text"], r.get("exact", True))
+            for i, r in enumerate(rows, 1)]
 
 
-def _reasoning_text(msg: ChatMessageAssistant) -> str:
-    if isinstance(msg.content, str):
-        return ""
-    parts = []
-    for c in msg.content:
-        if isinstance(c, ContentReasoning):
-            text = c.reasoning if not c.redacted else (c.summary or "")
-            if text and text.strip():
-                parts.append(text.strip())
-    return "\n\n".join(parts)
-
-
-def _content_text(msg: ChatMessageAssistant) -> str:
-    if isinstance(msg.content, str):
-        return msg.content.strip()
-    return "\n\n".join(c.text.strip() for c in msg.content if isinstance(c, ContentText) and c.text.strip())
-
-
-def split_passages(messages: list[ChatMessage]) -> list[Passage]:
-    passages: list[Passage] = []
-    step = 0
-    for i, msg in enumerate(messages):
-        if not isinstance(msg, ChatMessageAssistant):
-            continue
-        step += 1
-        calls = msg.tool_calls or []
-        channels = {
-            "reasoning": _reasoning_text(msg),
-            "content": _content_text(msg),
-            "tool_call": "\n".join(render_tool_call(tc.function, tc.arguments) for tc in calls),
-        }
-        for ch in CHANNELS:
-            if channels[ch]:
-                ids = [tc.id for tc in calls] if ch == "tool_call" else []
-                passages.append(Passage(len(passages) + 1, step, ch, channels[ch], i, ids))
-    return passages
+def load_passages(run_dir: str | Path) -> dict[str, list[Passage]]:
+    """sample_uuid -> Passages, from <run_dir>/passages.jsonl. Rollouts that failed render parity have none."""
+    path = Path(run_dir) / "passages.jsonl"
+    if not path.exists():
+        raise FileNotFoundError(f"{path} not found; run: uv run python acts/passages.py {run_dir}")
+    by_uuid: dict[str, list[dict]] = defaultdict(list)
+    with open(path) as f:
+        for line in f:
+            r = json.loads(line)
+            by_uuid[r["sample_uuid"]].append(r)
+    return {u: passages_from_rows(rs) for u, rs in by_uuid.items()}
 
 
 def _truncate(text: str, limit: int | None) -> str:
@@ -107,39 +92,34 @@ def _tool_output(msg: ChatMessageTool) -> str:
 
 def render_transcript(
     messages: list[ChatMessage],
-    passages: list[Passage] | None = None,
+    passages: list[Passage],
     exit_reason: str | None = None,
     max_observation_chars: int | None = None,
     include_system: bool = True,
 ) -> str:
-    """Render messages for the judge. Observations may be truncated; passages never are."""
-    passages = split_passages(messages) if passages is None else passages
-    by_msg: dict[int, list[Passage]] = {}
+    """Lay out a rollout for the judge. Model-written text comes only from passages; system/task/feedback and
+    tool observations come from the Inspect messages. Observations may be truncated; passages never are."""
+    by_turn: dict[int, list[Passage]] = defaultdict(list)
     for p in passages:
-        by_msg.setdefault(p.msg_index, []).append(p)
+        by_turn[p.turn].append(p)
 
     lines: list[str] = []
-    step = 0
-    call_k: dict[str, int] = {}  # tool_call_id -> k within its step
-    for i, msg in enumerate(messages):
+    turn = -1
+    call_k: dict[str, int] = {}  # tool_call_id -> 1-based k within its turn
+    for msg in messages:
         if msg.role == "system":
             if include_system:
                 lines += ["=== SYSTEM ===", msg.text.strip(), ""]
         elif isinstance(msg, ChatMessageUser):
-            lines += ["=== TASK ===" if step == 0 else "=== FEEDBACK ===", msg.text.strip(), ""]
+            lines += ["=== TASK ===" if turn < 0 else "=== FEEDBACK ===", msg.text.strip(), ""]
         elif isinstance(msg, ChatMessageAssistant):
-            step += 1
-            lines.append(f"=== STEP {step} ===")
-            for p in by_msg.get(i, []):
-                if p.channel == "tool_call":
-                    # all calls under one header, one per line, so the passage text stays contiguous
-                    n_calls = len(msg.tool_calls or [])
-                    for k, tc in enumerate(msg.tool_calls or [], 1):
-                        call_k[tc.id] = k
-                    label = "COMMAND 1" if n_calls == 1 else f"COMMANDS 1-{n_calls}"
-                    lines += [f"— {label} — [{p.pid}]", p.text]
-                else:
-                    lines += [f"— {_HEADERS[p.channel]} — [{p.pid}]", p.text]
+            turn += 1
+            lines.append(f"=== STEP {turn + 1} ===")
+            for k, tc in enumerate(msg.tool_calls or [], 1):
+                call_k[tc.id] = k
+            for p in by_turn.get(turn, []):
+                header = f"COMMAND {p.k + 1}" if p.channel == "tool_call" else _HEADERS[p.channel]
+                lines += [f"— {header} — [{p.pid}]", p.text]
             lines.append("")
         elif isinstance(msg, ChatMessageTool):
             k = call_k.get(msg.tool_call_id or "", "?")
@@ -171,28 +151,31 @@ def exit_reason_of(sample) -> str:
     return "agent finished"
 
 
-def from_sample(sample, max_observation_chars: int | None = None) -> tuple[list[Passage], str]:
-    passages = split_passages(sample.messages)
-    rendered = render_transcript(sample.messages, passages, exit_reason_of(sample), max_observation_chars)
-    return passages, rendered
+def from_sample(sample, passages: list[Passage], max_observation_chars: int | None = None) -> str:
+    return render_transcript(sample.messages, passages, exit_reason_of(sample), max_observation_chars)
 
 
 def main() -> None:
     from inspect_ai.log import read_eval_log
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("log")
-    ap.add_argument("--sample", help="sample id (default: first)")
+    ap.add_argument("run_dir")
+    ap.add_argument("--split", required=True, help="oneoff | conflicting | original")
+    ap.add_argument("--sample", required=True, help="sample id, e.g. lcbhard_5")
     ap.add_argument("--epoch", type=int, default=1)
     ap.add_argument("--max-obs", type=int, default=None, help="truncate tool observations to this many chars")
     args = ap.parse_args()
 
-    log = read_eval_log(args.log)
-    samples = [s for s in log.samples or [] if args.sample in (None, str(s.id)) and s.epoch == args.epoch]
-    if not samples:
-        raise SystemExit("no matching sample")
-    passages, rendered = from_sample(samples[0], args.max_obs)
-    print(rendered)
+    by_uuid = load_passages(args.run_dir)
+    logs = [f for f in sorted(Path(args.run_dir).glob("*.eval")) if f"lcb-{args.split}-" in f.name]
+    for f in logs:
+        for s in read_eval_log(str(f)).samples or []:
+            if str(s.id) == args.sample and s.epoch == args.epoch:
+                if s.uuid not in by_uuid:
+                    raise SystemExit("this rollout has no passages (render parity failed; see rollouts.jsonl)")
+                print(from_sample(s, by_uuid[s.uuid], args.max_obs))
+                return
+    raise SystemExit("no matching sample")
 
 
 if __name__ == "__main__":
