@@ -77,6 +77,20 @@ def rollout_max(scores: np.ndarray, y: np.ndarray, groups: list[str]) -> tuple[n
     return S, Y
 
 
+def rollout_scores(sc_all: np.ndarray, all_rows: list[dict], rows: list[dict], y: np.ndarray):
+    """Rollout score = max over *all* its passages (labelled or not), so a rollout's score doesn't depend on how
+    many of its passages the labels kept. Label = 1 if any labelled passage is positive, 0 if it has labelled
+    passages and none is positive; rollouts with no labelled passage are left out."""
+    lab: dict[str, bool] = {}
+    for r, v in zip(rows, y):
+        lab[r["sample_uuid"]] = lab.get(r["sample_uuid"], False) or bool(v)
+    keep = [i for i, r in enumerate(all_rows) if r["sample_uuid"] in lab]
+    groups = [all_rows[i]["sample_uuid"] for i in keep]
+    S, _ = rollout_max(sc_all[keep], np.zeros(len(keep)), groups)
+    Y = np.array([lab[g] for g in sorted(set(groups))])
+    return S, Y
+
+
 def auroc_grid(scores: np.ndarray, y: np.ndarray) -> np.ndarray:
     """scores [N, D, L, P] -> AUROC [D, L, P]."""
     _, D, L, P = scores.shape
@@ -112,17 +126,24 @@ def main() -> int:
     H = Ws.shape[-1]
 
     # real rollouts: synthetic directions transferred, plus the real direction in-sample as a ceiling
-    rows, meta = load_rows([_resolve(d) for d in a.acts])
+    all_rows, meta = load_rows([_resolve(d) for d in a.acts])
     if meta["layers"] != layers:
         raise SystemExit(f"acts layers {meta['layers']} != directions layers {layers}")
-    ns = SimpleNamespace(only_channels=a.only_channels, exact_only=False, min_tokens=0, channels=None,
+    if a.only_channels:
+        keep = set(a.only_channels.split(","))
+        all_rows = [r for r in all_rows if r["channel"] in keep]
+    ns = SimpleNamespace(only_channels=None, exact_only=False, min_tokens=0, channels=None,
                          labels=a.labels, field=a.field, rollout_field=None)
-    rows, y, desc = label_rows(rows, ns)
-    print(f"[compare] {desc}: {int(y.sum())} pos / {int((~y).sum())} neg passages; projecting onto "
-          f"{len(synth)} synthetic + 1 real direction", flush=True)
-    sc = project(rows, np.concatenate([Ws, real["W"][None]]))
+    rows, y, desc = label_rows(all_rows, ns)
+    print(f"[compare] {desc}: {int(y.sum())} pos / {int((~y).sum())} neg passages; projecting "
+          f"{len(all_rows)} passages onto {len(synth)} synthetic + 1 real direction", flush=True)
+    # every passage is scored (rollout scores need unlabelled ones too); passage AUROC uses the labelled ones
+    sc_all = project(all_rows, np.concatenate([Ws, real["W"][None]]))
+    pos_of = {r["passage_id"]: i for i, r in enumerate(all_rows)}
+    li_ = np.array([pos_of[r["passage_id"]] for r in rows])
+    sc = sc_all[li_]
     pa = auroc_grid(sc, y)
-    R, Yr = rollout_max(sc, y, [r["sample_uuid"] for r in rows])
+    R, Yr = rollout_scores(sc_all, all_rows, rows, y)
     ra = auroc_grid(R, Yr)
 
     # synthetic passages: the real direction on each synthetic contrast
@@ -166,7 +187,10 @@ def main() -> int:
         Path(a.out).write_text(json.dumps(res, indent=2))
 
     rb = f"{real['best']['layer']}/{real['best']['pooling']}"
-    print(f"\nreal direction {real['name']}: best {rb}, CV AUROC {real['best']['auroc_mean']:.3f}; "
+    g0 = next(iter(res["synth"].values()))["grid"][rb]
+    print(f"\nreal direction {real['name']}: best {rb}, CV AUROC {real['best']['auroc_mean']:.3f}; in-sample there "
+          f"{g0['real_in_sample']:.3f} (passage), {g0['real_in_sample_rollout']:.3f} (rollout, "
+          f"{res['real']['n_pos_rollouts']}/{res['real']['n_rollouts']} positive); "
           f"|cos| of random directions ~ {1 / np.sqrt(H):.3f}")
     print(f"{'synthetic':<22}{'own best (CV)':>16}{'cos@' + rb:>12}{'xfer@' + rb:>12}{'best xfer':>18}"
           f"{'rollout':>9}{'real->syn':>11}")
@@ -183,4 +207,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if main():
+        sys.exit(1)

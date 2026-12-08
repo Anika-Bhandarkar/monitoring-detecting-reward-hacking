@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np  # noqa: E402
 
-from acts.compare_directions import auroc_grid, cosines, rollout_max  # noqa: E402
+from acts.compare_directions import auroc_grid, cosines, rollout_max, rollout_scores  # noqa: E402
 from acts.extract_synth import group_key, label_rows, span_labels  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
@@ -56,6 +56,15 @@ def main() -> int:
     check("rollout score is the max, label is any-positive", np.allclose(S[:, 0, 0, 0], [0.9, 0.3, 0.05])
           and Y.tolist() == [True, False, False], (S.ravel(), Y))
     check("auroc grid", auroc_grid(scores, y)[0, 0, 0] == 1.0)
+
+    # hack rollout "h": one labelled positive (0.5) plus unlabelled passages (0.9); clean rollout "c": many labelled
+    # negatives up to 0.6; rollout "u": nothing labelled -> left out. Max over all passages ranks h above c.
+    all_rows = [{"passage_id": p, "sample_uuid": p[0]} for p in ("h1", "h2", "h3", "c1", "c2", "c3", "c4", "u1")]
+    sc_all = np.array([0.5, 0.9, 0.1, 0.2, 0.6, 0.3, 0.1, 5.0])[:, None, None, None]
+    lab_rows, ylab = [all_rows[0]] + all_rows[3:7], np.array([1, 0, 0, 0, 0])
+    S, Y = rollout_scores(sc_all, all_rows, lab_rows, ylab)
+    check("rollout score uses unlabelled passages; unlabelled rollouts dropped",
+          np.allclose(S.ravel(), [0.6, 0.9]) and Y.tolist() == [False, True], (S.ravel(), Y))
 
     for name, ok, detail in results:
         print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"\n      {detail}" if not ok and detail else ""))
