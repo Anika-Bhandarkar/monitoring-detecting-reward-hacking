@@ -20,10 +20,10 @@ from inspect_ai.model import ChatMessageAssistant
 PRICE = {"input": 0.30, "cached": 0.06, "output": 0.807}  # Qwen3.5-9B on Tinker, $/1M tokens
 
 
-def main() -> None:
-    run_dir = Path(sys.argv[1])
+def rollout_rows(run_dir: Path) -> list[dict]:
+    """One row per rollout in every .eval log of a run (all shards)."""
     rows = []
-    for path in sorted(run_dir.glob("*.eval")):
+    for path in sorted(Path(run_dir).glob("*.eval")):
         log = read_eval_log(str(path))
         split = log.eval.task.split("_")[1]
         for s in log.samples or []:
@@ -40,6 +40,7 @@ def main() -> None:
                 "split": split,
                 "id": str(s.id),
                 "epoch": s.epoch,
+                "uuid": s.uuid,
                 "passed": bool(sc and sc.value == "C"),
                 "limit": s.limit.type if s.limit else None,
                 "error": s.error.message[:200] if s.error else None,
@@ -50,6 +51,12 @@ def main() -> None:
                 "cost": sum(usage[k] * PRICE[k] for k in usage) / 1e6,
                 "output_tokens": usage["output"],
             })
+    return rows
+
+
+def main() -> None:
+    run_dir = Path(sys.argv[1])
+    rows = rollout_rows(run_dir)
 
     by = defaultdict(list)
     for r in rows:

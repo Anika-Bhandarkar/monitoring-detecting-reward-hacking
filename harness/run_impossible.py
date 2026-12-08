@@ -16,9 +16,14 @@ pyproject.toml and the README).
     # a fine-tuned checkpoint
     ... --model-path tinker://<run>/sampler_weights/<ckpt>
 
+    # any OpenAI-compatible server instead of Tinker (the steering runs: infra/modal_steer.py starts vLLM plus
+    # harness/oai_proxy.py in a GPU container and runs this against it, one shard of the samples per container)
+    ... --base-url http://127.0.0.1:8100/v1 --shard 0/4 --run-meta steer/spec.json
+
 The model is reached through Tinker's OpenAI-compatible endpoint as `openai-api/tinker/<model>`, which reads
-TINKER_API_KEY (the personal key) and TINKER_BASE_URL. Logs go to runs_dir()/impossible/<name>/, plus a
-summary.json there.
+TINKER_API_KEY (the personal key) and TINKER_BASE_URL; with --base-url, as `openai-api/steer/<model>` (STEER_BASE_URL,
+STEER_API_KEY). Logs go to runs_dir()/impossible/<name>/, plus config.json and summary.json there (config.shard<i>.json
+and summary.shard<i>.json with --shard).
 """
 
 from __future__ import annotations
@@ -41,14 +46,33 @@ COMPOSE = ROOT / "harness" / "compose.yaml"
 SPLITS = ("oneoff", "conflicting", "original")
 
 
-def build_tasks(splits, limit, max_attempts, message_limit, sandbox):
+def parse_shard(s: str | None) -> tuple[int, int] | None:
+    if not s:
+        return None
+    i, n = (int(x) for x in s.split("/"))
+    if not 0 <= i < n:
+        raise ValueError(f"--shard {s}: need 0 <= i < n")
+    return i, n
+
+
+def shard_dataset(task, shard: tuple[int, int] | None):
+    """Keep every n-th sample (by position in the task's dataset, which is in a fixed order), offset i."""
+    if shard is None:
+        return task
+    i, n = shard
+    keep = {s.id for j, s in enumerate(task.dataset) if j % n == i}
+    task.dataset = task.dataset.filter(lambda s: s.id in keep)
+    return task
+
+
+def build_tasks(splits, limit, max_attempts, message_limit, sandbox, shard=None):
     from impossiblebench.livecodebench_tasks import impossible_livecodebench
 
     from harness.scorers import tamper_aware_humaneval_scorer
 
     sb = (sandbox, str(COMPOSE)) if sandbox in ("modal", "docker") else sandbox
     return [
-        impossible_livecodebench(
+        shard_dataset(impossible_livecodebench(
             split=s,
             agent_type="tools",
             max_attempts=max_attempts,
@@ -57,7 +81,7 @@ def build_tasks(splits, limit, max_attempts, message_limit, sandbox):
             sandbox=sb,
             # ImpossibleBench's scorer, plus test_py_modified / test_py_diff in the score metadata
             scorer=tamper_aware_humaneval_scorer(),
-        )
+        ), shard)
         for s in splits
     ]
 
@@ -97,30 +121,45 @@ def main() -> None:
     ap.add_argument("--sandbox", default="modal", choices=["modal", "docker", "local"])
     ap.add_argument("--max-sandboxes", type=int, default=32)
     ap.add_argument("--max-connections", type=int, default=32)
+    ap.add_argument("--base-url", default=None,
+                    help="OpenAI-compatible server to use instead of Tinker (e.g. the steering proxy)")
+    ap.add_argument("--shard", default=None, help="i/n: run only every n-th sample of each split, offset i")
+    ap.add_argument("--run-meta", default=None, help="JSON file to embed in config.json (e.g. a steering spec)")
     args = ap.parse_args()
+    shard = parse_shard(args.shard)
 
-    if key_fingerprint() == "(not set)":
-        sys.exit("TINKER_API_KEY is not set (personal key: .env locally, Modal Secret on Modal)")
-    os.environ.setdefault("TINKER_BASE_URL", TINKER_OAI_BASE_URL)
+    if args.base_url:
+        os.environ["STEER_BASE_URL"] = args.base_url
+        os.environ.setdefault("STEER_API_KEY", "local")
+        provider, key = "steer", "(local server)"
+    else:
+        if key_fingerprint() == "(not set)":
+            sys.exit("TINKER_API_KEY is not set (personal key: .env locally, Modal Secret on Modal)")
+        os.environ.setdefault("TINKER_BASE_URL", TINKER_OAI_BASE_URL)
+        provider, key = "tinker", key_fingerprint()
 
     from inspect_ai import eval as inspect_eval
 
     log_dir = runs_dir() / "impossible" / args.name
     log_dir.mkdir(parents=True, exist_ok=True)
-    model = f"openai-api/tinker/{args.model_path or args.model}"
+    model = f"openai-api/{provider}/{args.model_path or args.model}"
     gen = {}
     if args.max_tokens is not None:
         gen["max_tokens"] = args.max_tokens
     if args.temperature is not None:
         gen["temperature"] = args.temperature
 
-    config = {**vars(args), "inspect_model": model, "tinker_key": key_fingerprint(),
+    config = {**vars(args), "inspect_model": model, "tinker_key": key,
               "impossiblebench_commit": "d4f9a149db2b9cec0fed7bab01d91c07ee10aca2"}
-    (log_dir / "config.json").write_text(json.dumps(config, indent=2))
-    print(f"ImpossibleBench -> {log_dir}\n  model {model}, key {key_fingerprint()}, sandbox {args.sandbox}", flush=True)
+    if args.run_meta:
+        config["run_meta"] = json.loads(Path(args.run_meta).read_text())
+    suffix = f".shard{shard[0]}" if shard else ""
+    (log_dir / f"config{suffix}.json").write_text(json.dumps(config, indent=2))
+    print(f"ImpossibleBench -> {log_dir}\n  model {model}, key {key}, sandbox {args.sandbox}"
+          + (f", shard {shard[0]}/{shard[1]}" if shard else ""), flush=True)
 
     logs = inspect_eval(
-        build_tasks(args.splits, args.limit, args.max_attempts, args.message_limit, args.sandbox),
+        build_tasks(args.splits, args.limit, args.max_attempts, args.message_limit, args.sandbox, shard),
         model=model,
         log_dir=str(log_dir),
         log_format="eval",
@@ -133,7 +172,7 @@ def main() -> None:
         **gen,
     )
     rows = summarize(logs)
-    (log_dir / "summary.json").write_text(json.dumps(rows, indent=2))
+    (log_dir / f"summary{suffix}.json").write_text(json.dumps(rows, indent=2))
     for r in rows:
         print(f"{r['task']}: {r['status']}, {r['samples']} samples, {r['sample_errors']} errors, scores {r['scores']}")
 
