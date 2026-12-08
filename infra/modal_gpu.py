@@ -87,7 +87,7 @@ image = (
     .add_local_dir(
         str(_ROOT),
         REPO_MOUNT,
-        ignore=[".git", ".venv", ".env", "runs", "data", "**/__pycache__", "**/*.pyc"],
+        ignore=[".git", ".claude", ".venv", ".env", "runs", "data", "**/__pycache__", "**/*.pyc"],
     )
 )
 app = modal.App(f"{MODAL_APP_PREFIX}-gpu", image=image)

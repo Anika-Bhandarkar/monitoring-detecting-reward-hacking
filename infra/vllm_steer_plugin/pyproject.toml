@@ -1,0 +1,16 @@
+[project]
+name = "rh-steer"
+version = "0.1.0"
+description = "vLLM general plugin: residual-stream steering for Qwen3.5 from a spec file (RH_STEER_SPEC)"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.entry-points."vllm.general_plugins"]
+rh_steer = "rh_steer:register"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["rh_steer"]

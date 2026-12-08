@@ -15,7 +15,10 @@ block with hooks on the chosen decoder layers. Inside each hook it pools every p
   mean: average of the layer's output over the passage's tokens
   last: the layer's output at the passage's last token (for a tool call, the end of the call)
 Nothing larger than [passages, layers, 2, 4096] is kept. Output: runs/<run>/acts/<name>/ (see acts/store.py).
-Rollouts already written are skipped, so an interrupted job resumes.
+Rollouts already written are skipped, so an interrupted job resumes. --shard i/N splits the rollouts by a hash of
+their uuid so N jobs can share one output dir (each rollout writes its own files; each job rebuilds the index when
+it finishes, so the last one to finish leaves it complete):
+    for i in 0 1 2 3; do uv run modal run --detach infra/modal_gpu.py acts/extract.py <run> --shard $i/4; done
 
 --logprob-check K: for the first K rollouts, compare our log-probability of every token in each block with
 Tinker's compute_logprobs on the same tokens (base model, or the same tinker:// checkpoint). Our bf16 pass and
@@ -26,6 +29,7 @@ large disagreement. Results go in meta.json["logprob_check"]. Costs Tinker prefi
 from __future__ import annotations
 
 import argparse
+import hashlib
 import asyncio
 import json
 import math
@@ -181,7 +185,18 @@ def main() -> int:
     ap.add_argument("--logprob-check", type=int, default=2, help="compare with Tinker on the first K rollouts")
     ap.add_argument("--max-check-tokens", type=int, default=60_000, help="skip longer blocks in the check")
     ap.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--shard", default=None,
+                    help="i/N: only rollouts whose uuid hashes to shard i of N, so N jobs can run in parallel on one "
+                         "output dir; only shard 0 runs the logprob check")
     a = ap.parse_args()
+    shard = None
+    if a.shard:
+        i, n = (int(x) for x in a.shard.split("/"))
+        if not 0 <= i < n:
+            raise SystemExit(f"--shard {a.shard}: need 0 <= i < N")
+        shard = (i, n)
+        if i != 0:
+            a.logprob_check = 0
     load_env()
 
     import torch
@@ -229,6 +244,8 @@ def main() -> int:
     for f in files:
         log = read_eval_log(str(f), resolve_attachments=True)
         for s in log.samples or []:
+            if shard and int(hashlib.sha1(s.uuid.encode()).hexdigest(), 16) % shard[1] != shard[0]:
+                continue
             if a.limit is not None and n_seen >= a.limit:
                 break
             n_seen += 1
@@ -301,7 +318,7 @@ def main() -> int:
         "hook": "decoder layer output (residual stream after the block)",
         "n_rollouts": len({r["sample_uuid"] for r in rows}),
         "n_passages": len(rows),
-        "this_job": {**stats, "tokens_per_s": stats["tokens"] / stats["forward_s"] if stats["forward_s"] else None,
+        "this_job": {**stats, "shard": a.shard, "tokens_per_s": stats["tokens"] / stats["forward_s"] if stats["forward_s"] else None,
                      "wall_s": time.time() - t0},
         # a resumed job with nothing left to check keeps the earlier job's check
         "logprob_check": {"verdict": logprob_verdict(checks), "blocks": checks} if checks
